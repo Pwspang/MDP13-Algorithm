@@ -14,8 +14,8 @@ import random
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 # MyAlgorithm modules
-from algorithm import Obstacle, Node, fwd, left, right, turn_axes, turn_endpoint_delta, turn_heading_delta
-from consts import GRID_WIDTH, GRID_HEIGHT, GRID_MIN, GRID_MAX, STEP, Orientation, REAR_AXLE_TO_CENTER, TURN_COSTS, TURN_STEP_RAD, FULL_TURN_DEG
+from algorithm import Obstacle, Node, fwd, left, right, turn_axes, turn_endpoint_delta, turn_heading_delta, obstacle_face_endpoints
+from consts import GRID_WIDTH, GRID_HEIGHT, GRID_MIN, GRID_MAX, STEP, Orientation, REAR_AXLE_TO_CENTER, TURN_COSTS, TURN_STEP_RAD, FULL_TURN_DEG, VIEW_ANGLE_DEG, VIEW_K_MIN, VIEW_K_MAX
 from testing import get_random_map
 
 # Constants for Visualization
@@ -51,6 +51,9 @@ COLOR_FACE = (255, 120, 120)    # Soft red
 COLOR_FLASH = (255, 255, 255)   # White
 COLOR_SNAP_TEXT = (255, 220, 80) # Amber
 COLOR_START_ZONE = (30, 30, 45) # Dark slate for 4x4 start zone
+COLOR_VIEW_OUTER = (255, 220, 40, 70)  # Translucent yellow annular sector
+COLOR_VIEW_INNER = (255, 80, 80, 90)   # Translucent red blind zone
+COLOR_SNAP_TRIANGLE = (64, 224, 208, 100)  # Translucent turquoise
 
 # UI toggles
 DRAW_PATH = False
@@ -85,6 +88,102 @@ class Simulator:
         self.obstacle_by_id = {
             int(raw["id"]): obstacle for obstacle, raw in zip(self.obstacles, self.obstacles_data)
         }
+
+    def _grid_point_to_screen_int(self, grid_x: float, grid_y: float) -> tuple[int, int]:
+        sx, sy = self.to_screen_coords(grid_x, grid_y)
+        return int(round(sx)), int(round(sy))
+
+    def _camera_pose(self, x_grid: float, y_grid: float, theta_rad: float) -> tuple[float, float]:
+        return (
+            x_grid + REAR_AXLE_TO_CENTER * math.cos(theta_rad),
+            y_grid + REAR_AXLE_TO_CENTER * math.sin(theta_rad),
+        )
+
+    def _sector_polygon_points(
+        self,
+        center_x: float,
+        center_y: float,
+        heading_rad: float,
+        radius: float,
+        *,
+        segments: int = 24,
+    ) -> list[tuple[int, int]]:
+        half_angle = math.radians(VIEW_ANGLE_DEG / 2.0)
+        points = [self._grid_point_to_screen_int(center_x, center_y)]
+        for i in range(segments + 1):
+            frac = i / segments
+            angle = heading_rad - half_angle + (2.0 * half_angle * frac)
+            px = center_x + radius * math.cos(angle)
+            py = center_y + radius * math.sin(angle)
+            points.append(self._grid_point_to_screen_int(px, py))
+        return points
+
+    def _annular_sector_polygon_points(
+        self,
+        center_x: float,
+        center_y: float,
+        heading_rad: float,
+        inner_radius: float,
+        outer_radius: float,
+        *,
+        segments: int = 24,
+    ) -> list[tuple[int, int]]:
+        half_angle = math.radians(VIEW_ANGLE_DEG / 2.0)
+        points: list[tuple[int, int]] = []
+        for i in range(segments + 1):
+            frac = i / segments
+            angle = heading_rad - half_angle + (2.0 * half_angle * frac)
+            px = center_x + outer_radius * math.cos(angle)
+            py = center_y + outer_radius * math.sin(angle)
+            points.append(self._grid_point_to_screen_int(px, py))
+        for i in range(segments, -1, -1):
+            frac = i / segments
+            angle = heading_rad - half_angle + (2.0 * half_angle * frac)
+            px = center_x + inner_radius * math.cos(angle)
+            py = center_y + inner_radius * math.sin(angle)
+            points.append(self._grid_point_to_screen_int(px, py))
+        return points
+
+    def draw_camera_view_area(self, x_grid: float, y_grid: float, theta_rad: float):
+        camera_x, camera_y = self._camera_pose(x_grid, y_grid, theta_rad)
+        overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+
+        outer_points = self._annular_sector_polygon_points(
+            camera_x,
+            camera_y,
+            theta_rad,
+            VIEW_K_MIN,
+            VIEW_K_MAX,
+        )
+        inner_points = self._sector_polygon_points(
+            camera_x,
+            camera_y,
+            theta_rad,
+            VIEW_K_MIN,
+        )
+
+        if len(outer_points) >= 3:
+            pygame.draw.polygon(overlay, COLOR_VIEW_OUTER, outer_points)
+        if len(inner_points) >= 3:
+            pygame.draw.polygon(overlay, COLOR_VIEW_INNER, inner_points)
+
+        self.screen.blit(overlay, (0, 0))
+        return camera_x, camera_y
+
+    def draw_snap_triangle(self, camera_x: float, camera_y: float, obstacle_id: int):
+        obstacle = self.obstacle_by_id.get(obstacle_id)
+        if obstacle is None:
+            return
+
+        face_a, face_b = obstacle_face_endpoints(obstacle)
+        overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+        tri_points = [
+            self._grid_point_to_screen_int(camera_x, camera_y),
+            self._grid_point_to_screen_int(*face_a),
+            self._grid_point_to_screen_int(*face_b),
+        ]
+        pygame.draw.polygon(overlay, COLOR_SNAP_TRIANGLE, tri_points)
+        self.screen.blit(overlay, (0, 0))
 
     def to_screen_coords(self, grid_x, grid_y):
         """
@@ -547,6 +646,11 @@ class Simulator:
             # Draw Robot Animation (smooth frames)
             if frame_idx < len(frames):
                 x, y, theta = frames[frame_idx]
+                camera_x, camera_y = self.draw_camera_view_area(x, y, theta)
+
+                if frame_idx in snap_events:
+                    self.draw_snap_triangle(camera_x, camera_y, snap_events[frame_idx])
+
                 center = self.draw_robot(x, y, theta)
 
                 if frame_idx in snap_events:
@@ -566,6 +670,7 @@ class Simulator:
             else:
                 # Draw robot at final position
                 last_x, last_y, last_theta = frames[-1]
+                self.draw_camera_view_area(last_x, last_y, last_theta)
                 self.draw_robot(last_x, last_y, last_theta)
                 if AUTO_CLOSE_AFTER_FIN:
                     running = False

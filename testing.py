@@ -9,20 +9,17 @@ def get_sample_maps():
     Returns a list of obstacle configurations.
     Each configuration is a list of dictionaries compatible with MyAlgorithm/algorithm.py.
     Coordinates are 0-19 (for 20x20 grid).
-    Direction encoding (Orientation): 0=E, 1=N, 2=W, 3=S.
+    Direction encoding (Orientation): 0=E, 90=N, 180=W, 270=S.
     """
     maps = []
 
     # Map 1: Simple Scatter
     maps.append([
-        {'x': 15.5, 'y': 19.5, 'd': Orientation.DOWN, 'id': 0},
-        {'x': 2.5, 'y': 17.5, 'd': Orientation.DOWN, 'id': 1},
-        {'x': 9.5, 'y': 16.5, 'd': Orientation.RIGHT, 'id': 2},
-        {'x': 5.5, 'y': 11.5, 'd': Orientation.UP, 'id': 3},
-        {'x': 12.5, 'y': 10.5, 'd': Orientation.LEFT, 'id': 4},
-        {'x': 19.5, 'y': 8.5, 'd': Orientation.LEFT, 'id': 5},
-        {'x': 7.5, 'y': 5.5, 'd': Orientation.UP, 'id': 6},
-        {'x': 14.5, 'y': 2.5, 'd': Orientation.RIGHT, 'id': 7}
+        {'x': 5, 'y': 10, 'd': Orientation.UP, 'id': 0},
+        {'x': 10, 'y': 15, 'd': Orientation.RIGHT, 'id': 1},
+        {'x': 15, 'y': 5, 'd': Orientation.LEFT, 'id': 2},
+        {'x': 8, 'y': 8, 'd': Orientation.DOWN, 'id': 3},
+        {'x': 12, 'y': 12, 'd': Orientation.UP, 'id': 4}
     ])
     
     maps.append([
@@ -110,13 +107,13 @@ def get_random_map(
     num_obstacles: int = 5,
     *,
     seed: int | None = None,
-    min_coord: int = 4,
-    max_coord: int = 16,
+    min_coord: int = 0,
+    max_coord: int = 20,
 ):
     """
     Generate a random obstacle list for simulation.
     - Coordinates are in STEP increments within [min_coord, max_coord], inclusive.
-    - Directions use Orientation (0=E,1=N,2=W,3=S).
+    - Directions use Orientation (0=E,90=N,180=W,270=S).
     - Obstacle IDs are 0..num_obstacles-1.
     """
     rng = random.Random(seed)
