@@ -4,18 +4,19 @@ import os
 import time
 import math
 import json
+from http.client import RemoteDisconnected
 from urllib import error as urlerror
 from urllib import request as urlrequest
-from typing import Optional, Tuple, Any
+from typing import Optional, Any
 import random
 
 # Append current directory to path to ensure imports work
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 # MyAlgorithm modules
-from algorithm import Obstacle, Node, fwd, left, right
-from consts import GRID_WIDTH, GRID_HEIGHT, GRID_MIN, GRID_MAX, STEP, Orientation, REAR_AXLE_TO_CENTER, TURN_DELTAS, TURN_COSTS
-from testing import get_sample_maps, get_random_map
+from algorithm import Obstacle, Node, fwd, left, right, turn_axes, turn_endpoint_delta, turn_heading_delta
+from consts import GRID_WIDTH, GRID_HEIGHT, GRID_MIN, GRID_MAX, STEP, Orientation, REAR_AXLE_TO_CENTER, TURN_COSTS, TURN_STEP_RAD, FULL_TURN_DEG
+from testing import get_random_map
 
 # Constants for Visualization
 SCREEN_WIDTH = 800
@@ -55,7 +56,9 @@ COLOR_START_ZONE = (30, 30, 45) # Dark slate for 4x4 start zone
 DRAW_PATH = False
 AUTO_CLOSE_AFTER_FIN = True
 BACKEND_URL = "http://127.0.0.1:5001/path"
-BACKEND_TIMEOUT_SEC = 300
+BACKEND_TIMEOUT_SEC = 240
+BACKEND_RETRIES = 2
+BACKEND_RETRY_DELAY_SEC = 0.25
 
 class Simulator:
     def __init__(self, obstacles, robot_x, robot_y, robot_dir):
@@ -124,16 +127,14 @@ class Simulator:
             cx = top_left_x + OBSTACLE_SIZE // 2
             cy = top_left_y + OBSTACLE_SIZE // 2
             start_pos = (cx, cy)
-            end_pos = start_pos
-
-            if ob['d'] == Orientation.UP:
-                end_pos = (cx, top_left_y)
-            elif ob['d'] == Orientation.RIGHT:
-                end_pos = (top_left_x + OBSTACLE_SIZE, cy)
-            elif ob['d'] == Orientation.DOWN:
-                end_pos = (cx, top_left_y + OBSTACLE_SIZE)
-            elif ob['d'] == Orientation.LEFT:
-                end_pos = (top_left_x, cy)
+            angle = math.radians(int(ob["d"]) % FULL_TURN_DEG)
+            dir_x = math.cos(angle)
+            dir_y = math.sin(angle)
+            scale = (OBSTACLE_SIZE / 2) / max(abs(dir_x), abs(dir_y), 1e-9)
+            end_pos = (
+                int(round(cx + dir_x * scale)),
+                int(round(cy - dir_y * scale)),
+            )
 
             pygame.draw.line(self.screen, COLOR_FACE, start_pos, end_pos, 3)
 
@@ -144,8 +145,8 @@ class Simulator:
     def draw_robot(self, x_grid, y_grid, direction):
         # Node poses are rear-axle midpoints; convert to geometric centre for rendering.
         if isinstance(direction, (int, Orientation)):
-            t = int(direction) % 4
-            grid_angle = t * (math.pi / 2.0)
+            t = int(direction) % FULL_TURN_DEG
+            grid_angle = math.radians(t)
         else:
             grid_angle = float(direction)
 
@@ -211,14 +212,32 @@ class Simulator:
             method="POST",
         )
 
-        try:
-            with urlrequest.urlopen(req, timeout=BACKEND_TIMEOUT_SEC) as resp:
-                resp_text = resp.read().decode("utf-8")
-        except urlerror.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Backend HTTP error {exc.code}: {detail}") from exc
-        except urlerror.URLError as exc:
-            raise RuntimeError(f"Backend connection error: {exc.reason}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(1, BACKEND_RETRIES + 1):
+            try:
+                with urlrequest.urlopen(req, timeout=BACKEND_TIMEOUT_SEC) as resp:
+                    resp_text = resp.read().decode("utf-8")
+                break
+            except RemoteDisconnected as exc:
+                last_exc = exc
+                if attempt < BACKEND_RETRIES:
+                    time.sleep(BACKEND_RETRY_DELAY_SEC)
+                    continue
+                raise RuntimeError(
+                    "Backend closed the connection without responding. "
+                    "Ensure the Flask backend is running and not restarting."
+                ) from exc
+            except urlerror.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"Backend HTTP error {exc.code}: {detail}") from exc
+            except urlerror.URLError as exc:
+                last_exc = exc
+                if attempt < BACKEND_RETRIES:
+                    time.sleep(BACKEND_RETRY_DELAY_SEC)
+                    continue
+                raise RuntimeError(f"Backend connection error: {exc.reason}") from exc
+        else:
+            raise RuntimeError("Backend request failed unexpectedly.") from last_exc
 
         try:
             parsed = json.loads(resp_text)
@@ -300,45 +319,45 @@ class Simulator:
 
         # Build animation frames from actions (smooth arc for turns)
         def heading_to_angle(t: int) -> float:
-            return (t % 4) * (math.pi / 2.0)  # 0=E, pi/2=N, pi=W, 3pi/2=S
+            return math.radians(t % FULL_TURN_DEG)
 
         def expected_next_pose(a: Node, act: str) -> Optional[Node]:
-            """Match the exact endpoint math in MyAlgorithm/algorithm.py get_neighbors_and_costs()."""
+            """Match the exact endpoint math in MyAlgorithm/algorithm.py get_neighbors()."""
             fx, fy = fwd(a.t)
             lx, ly = left(a.t)
             rx, ry = right(a.t)
 
             if act == "FS":
-                return Node(a.x + STEP * fx, a.y + STEP * fy, a.t % 4)
+                return Node(a.x + STEP * fx, a.y + STEP * fy, a.t)
             if act == "BS":
-                return Node(a.x - STEP * fx, a.y - STEP * fy, a.t % 4)
+                return Node(a.x - STEP * fx, a.y - STEP * fy, a.t)
             if act == "FL":
-                f, p = TURN_DELTAS["FL"]
+                f, p = turn_endpoint_delta("FL")
                 return Node(
                     a.x + f * fx + p * lx,
                     a.y + f * fy + p * ly,
-                    (a.t + 1) % 4,
+                    a.t + turn_heading_delta("FL"),
                 )
             if act == "FR":
-                f, p = TURN_DELTAS["FR"]
+                f, p = turn_endpoint_delta("FR")
                 return Node(
                     a.x + f * fx + p * rx,
                     a.y + f * fy + p * ry,
-                    (a.t - 1) % 4,
+                    a.t + turn_heading_delta("FR"),
                 )
             if act == "BL":
-                f, p = TURN_DELTAS["BL"]
+                f, p = turn_endpoint_delta("BL")
                 return Node(
                     a.x - f * fx + p * lx,
                     a.y - f * fy + p * ly,
-                    (a.t - 1) % 4,
+                    a.t + turn_heading_delta("BL"),
                 )
             if act == "BR":
-                f, p = TURN_DELTAS["BR"]
+                f, p = turn_endpoint_delta("BR")
                 return Node(
                     a.x - f * fx + p * rx,
                     a.y - f * fy + p * ry,
-                    (a.t + 1) % 4,
+                    a.t + turn_heading_delta("BR"),
                 )
             return None
 
@@ -415,26 +434,25 @@ class Simulator:
                     frames.append((nx, ny, a_theta))
 
             else:
-                # Turn segment: sample the same experimental "quarter-turn" curve as the planner.
-                f, p = TURN_DELTAS[act]
+                # Turn segment: sample the same 30-degree arc as the planner.
+                a_axis, b_axis = turn_axes(act)
                 fx, fy = fwd(a.t)
                 lx, ly = left(a.t)
                 sgn_x = 1.0 if act in ("FL", "FR") else -1.0
                 sgn_y = 1.0 if act in ("FL", "BL") else -1.0
 
-                # Heading change sign matches algorithm.py: FL, BR -> CCW (+1); FR, BL -> CW (-1)
                 sign = 1 if act in ("FL", "BR") else -1
                 a_theta = heading_to_angle(a.t)
                 b_theta = heading_to_angle(b.t)
 
                 for i in range(1, SUBSTEPS_TURN + 1):
                     s = i / SUBSTEPS_TURN
-                    theta = (math.pi / 2.0) * s
-                    x_local = sgn_x * f * math.sin(theta)
-                    y_local = sgn_y * p * (1.0 - math.cos(theta))
+                    theta = TURN_STEP_RAD * s
+                    x_local = sgn_x * a_axis * math.sin(theta)
+                    y_local = sgn_y * b_axis * (1.0 - math.cos(theta))
                     nx = a.x + x_local * fx + y_local * lx
                     ny = a.y + x_local * fy + y_local * ly
-                    ntheta = a_theta + sign * (math.pi / 2.0) * s
+                    ntheta = a_theta + sign * TURN_STEP_RAD * s
                     frames.append((nx, ny, ntheta))
 
                 # Force exact end pose to match algorithm nodes.
@@ -565,16 +583,14 @@ sum_total_time = 0.0
 
 while True:
     # Random map each run
-    # rng = random.Random()
-    # possible_total_num_obstacles = [4,5,6,7,8]
-    # total_num_obstacles = rng.choice(possible_total_num_obstacles)
-    # selected_map = get_random_map(num_obstacles=total_num_obstacles)
-    maps = get_sample_maps()
-    selected_map = maps[0] 
+    rng = random.Random()
+    possible_total_num_obstacles = [5,6,7,8]
+    total_num_obstacles = rng.choice(possible_total_num_obstacles)
+    selected_map = get_random_map(num_obstacles=total_num_obstacles)
 
     # Robot Start Config (geometric centre, in grid units)
     start_x = 2
-    start_y = 1.5
+    start_y = 1.75
     start_dir = Orientation.UP
 
     sim = Simulator(selected_map, start_x, start_y, start_dir)
@@ -590,27 +606,3 @@ while True:
     avg_total_time = sum_total_time / run_count
     print(f"Running avg visit rate: {avg_visit_rate:.3f}")
     print(f"Running avg total time: {avg_total_time:.2f}s")
-
-# Load map testing.py
-maps = get_sample_maps()
-selected_map = maps[1] 
-
-# Robot Start Config (geometric centre, in grid units)
-start_x = 2
-start_y = 1.5
-start_dir = Orientation.UP
-
-sim = Simulator(selected_map, start_x, start_y, start_dir)
-stats = sim.start_simulation()
-
-run_count += 1
-sum_visited += stats["visited"]
-sum_total_obstacles += stats["total_obstacles"]
-sum_total_time += stats["total_time"]
-
-avg_visited = sum_visited / run_count
-avg_visit_rate = (sum_visited / sum_total_obstacles) if sum_total_obstacles else 0.0
-avg_total_time = sum_total_time / run_count
-print(f"Running avg visited obstacles: {avg_visited:.2f}")
-print(f"Running avg visit rate: {avg_visit_rate:.3f}")
-print(f"Running avg total time: {avg_total_time:.2f}s")

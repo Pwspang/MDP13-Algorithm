@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import traceback
 from typing import Any, Dict, List, Optional
 
 from flask import Flask, jsonify, request
@@ -102,9 +103,17 @@ def path_finding():
         print(json.dumps(response, indent=2))
         return jsonify(response), 400
 
-    planner = AStarPlanner()
-    planner.set_obstacles(obstacles)
-    result = plan_overall_path(start, planner)
+    try:
+        planner = AStarPlanner()
+        planner.set_obstacles(obstacles)
+        result = plan_overall_path(start, planner)
+    except Exception as exc:
+        response = {"data": None, "error": f"Internal planner error: {exc}"}
+        print("Backend exception while planning:")
+        traceback.print_exc()
+        print("Sending response JSON:")
+        print(json.dumps(response, indent=2))
+        return jsonify(response), 500
 
     if result is None:
         response = {"data": None, "error": "No feasible path found."}
@@ -120,5 +129,4 @@ def path_finding():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5001, debug=True)
-
+    app.run(host="0.0.0.0", port=5001, debug=False, use_reloader=False)
